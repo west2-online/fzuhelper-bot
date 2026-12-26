@@ -47,17 +47,48 @@ async def _(request: Request):
             return {"message": "Not processed"}
 
 
+async def wait_for_release_assets(
+    repo: str,
+    tag: str,
+    expected_release_id: int,
+    max_attempts: int = 24,
+    interval: float = 5,
+) -> Release | None:
+    """轮询 GitHub release，直到指定 release 出现非空的 assets。"""
+    for attempt in range(max_attempts):
+        try:
+            latest = await fetch_release(repo, tag)
+            if latest.id == expected_release_id and latest.assets:
+                nonebot.logger.info(
+                    f"已获取到 release({expected_release_id}) 的 assets (第{attempt + 1}次查询)"
+                )
+                return latest
+        except Exception as e:  # noqa: BLE001
+            nonebot.logger.warning(f"查询 release({tag}) 失败(第{attempt + 1}次): {e!s}")
+
+        if attempt < max_attempts - 1:
+            await asyncio.sleep(interval)
+
+    nonebot.logger.warning(
+        f"等待 release({expected_release_id}) 的 assets 超时(共尝试{max_attempts}次)"
+    )
+    return None
+
+
 async def try_upload_apk(release: Release, group_openid: str) -> None:
     """下载 release 里的 apk 并上传到群，失败时重试。"""
     max_retries = 3
     retry_delay = 5
 
-    await asyncio.sleep(retry_delay)
+    if not release.assets:
+        nonebot.logger.warning(f"release({release.id}) 没有可上传的 asset，跳过上传")
+        return
+
+    apk_asset = release.assets[0]
+    apk_name = apk_asset.name.replace(".apk", ".Apk")
 
     for attempt in range(max_retries):
         try:
-            apk_asset = release.assets[0]
-            apk_name = apk_asset.name.replace(".apk", ".Apk")
             file = await GitHubProxy.download_file(apk_asset.browser_download_url, True)
             await upload_group_file(group_openid, apk_name, file)
 
@@ -101,14 +132,17 @@ async def handle_release(payload: dict):
 
         message = MessageSegment.markdown(f"## ⬆️ {release.name} 更新日志\n" + git_log)
 
-        async def publish(test_group: TestGroupConfig):
+        async def publish_assets(test_group: TestGroupConfig, alpha_release: Release):
             try:
-                await send_group_message(test_group.test_group_openid, message)
-                alpha_release = await fetch_release(config.app_repo, "alpha")
                 version = get_apk_version(alpha_release)
 
                 if test_group.push_android:
                     await try_upload_apk(alpha_release, test_group.test_group_openid)
+
+                if (test_group.push_apple or test_group.push_harmony) and version is None:
+                    nonebot.logger.warning(
+                        f"无法从 release({alpha_release.id}) 提取版本号，跳过审核状态轮询"
+                    )
 
                 if test_group.push_apple and version is not None:
                     add_pending(test_group.test_group_openid, version, "apple")
@@ -120,10 +154,34 @@ async def handle_release(payload: dict):
                     f"推送测试群 {test_group.test_group_openid} 失败"
                 )
 
-        for test_group in config.test_groups:
-            task = asyncio.create_task(publish(test_group))
-            background_tasks.add(task)
-            task.add_done_callback(background_tasks.discard)
+        async def publish_all():
+            for test_group in config.test_groups:
+                try:
+                    await send_group_message(test_group.test_group_openid, message)
+                except Exception:  # noqa: BLE001
+                    nonebot.logger.exception(
+                        f"发送更新日志到测试群 {test_group.test_group_openid} 失败"
+                    )
+
+            alpha_release = await wait_for_release_assets(
+                config.app_repo, "alpha", release.id
+            )
+            if alpha_release is None:
+                nonebot.logger.warning(
+                    f"未获取到 release({release.id}) 的 assets，跳过 APK 上传和审核轮询"
+                )
+                return
+
+            await asyncio.gather(
+                *(
+                    publish_assets(test_group, alpha_release)
+                    for test_group in config.test_groups
+                )
+            )
+
+        task = asyncio.create_task(publish_all())
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
 
         return {"message": "ok"}
 
